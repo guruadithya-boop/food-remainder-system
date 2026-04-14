@@ -1,0 +1,244 @@
+from flask import Flask, request, jsonify
+from flask_cors import CORS
+import firebase_admin
+from firebase_admin import credentials, firestore
+from datetime import datetime
+import os
+import json
+
+app = Flask(__name__)
+CORS(app, resources={r"/api/*": {"origins": "*"}})
+
+# Initialize Firebase
+try:
+    firebase_creds = os.environ.get('FIREBASE_CREDENTIALS')
+    if firebase_creds:
+        cred_dict = json.loads(firebase_creds)
+        cred = credentials.Certificate(cred_dict)
+        if not firebase_admin._apps:
+            firebase_admin.initialize_app(cred)
+        db = firestore.client()
+        print("✅ Firebase initialized")
+    else:
+        print("⚠️ No Firebase credentials")
+        db = None
+except Exception as e:
+    print(f"❌ Firebase error: {e}")
+    db = None
+
+def calculate_days_left(expiry_date):
+    if isinstance(expiry_date, str):
+        expiry_date = datetime.fromisoformat(expiry_date.replace('Z', '+00:00'))
+    now = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    expiry = expiry_date.replace(hour=0, minute=0, second=0, microsecond=0)
+    return (expiry - now).days
+
+def get_status(days_left):
+    if days_left < 0:
+        return {'status': 'expired', 'color': '#f44336', 'text': 'Expired'}
+    elif days_left == 0:
+        return {'status': 'critical', 'color': '#ff9800', 'text': 'Expires Today'}
+    elif days_left <= 3:
+        return {'status': 'warning', 'color': '#ff9800', 'text': 'Expiring Soon'}
+    elif days_left <= 7:
+        return {'status': 'caution', 'color': '#ffc107', 'text': 'Use Soon'}
+    return {'status': 'fresh', 'color': '#4caf50', 'text': 'Fresh'}
+
+def serialize_food_item(doc):
+    food_data = doc.to_dict()
+    food_data['id'] = doc.id
+    for field in ['expiryDate', 'purchaseDate', 'createdAt', 'updatedAt']:
+        if field in food_data and food_data[field]:
+            food_data[field] = food_data[field].isoformat()
+    return food_data
+
+@app.route('/')
+@app.route('/api')
+def index():
+    return jsonify({
+        'name': '🍎 Food Reminder API',
+        'version': '1.0.0',
+        'status': 'running',
+        'firebase': 'connected' if db else 'not configured'
+    })
+
+@app.route('/api/health')
+def health():
+    return jsonify({'status': 'healthy', 'firebase': 'ok' if db else 'missing'})
+
+@app.route('/api/foods/<user_id>', methods=['GET'])
+def get_foods(user_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        foods_ref = db.collection('foods').document(user_id).collection('items')
+        docs = foods_ref.order_by('expiryDate').stream()
+        foods = [serialize_food_item(doc) for doc in docs]
+        return jsonify({'success': True, 'data': foods, 'count': len(foods)})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/foods/<user_id>', methods=['POST'])
+def add_food(user_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        data = request.json
+        if not data.get('name') or not data.get('expiryDate'):
+            return jsonify({'success': False, 'error': 'Name and expiry date required'}), 400
+        
+        food_data = {
+            'name': data['name'],
+            'category': data.get('category', ''),
+            'expiryDate': datetime.fromisoformat(data['expiryDate'].replace('Z', '+00:00')),
+            'purchaseDate': datetime.fromisoformat(data['purchaseDate'].replace('Z', '+00:00')) if data.get('purchaseDate') else datetime.now(),
+            'quantity': data.get('quantity', ''),
+            'location': data.get('location', 'Fridge'),
+            'notes': data.get('notes', ''),
+            'createdAt': datetime.now(),
+            'updatedAt': datetime.now()
+        }
+        
+        doc_ref = db.collection('foods').document(user_id).collection('items').add(food_data)
+        return jsonify({'success': True, 'id': doc_ref[1].id, 'message': 'Added successfully'}), 201
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/foods/<user_id>/<food_id>', methods=['PUT'])
+def update_food(user_id, food_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        data = request.json
+        update_data = {'updatedAt': datetime.now()}
+        
+        if 'name' in data:
+            update_data['name'] = data['name']
+        if 'category' in data:
+            update_data['category'] = data['category']
+        if 'expiryDate' in data:
+            update_data['expiryDate'] = datetime.fromisoformat(data['expiryDate'].replace('Z', '+00:00'))
+        if 'quantity' in data:
+            update_data['quantity'] = data['quantity']
+        if 'location' in data:
+            update_data['location'] = data['location']
+        if 'notes' in data:
+            update_data['notes'] = data['notes']
+        
+        db.collection('foods').document(user_id).collection('items').document(food_id).update(update_data)
+        return jsonify({'success': True, 'message': 'Updated successfully'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/foods/<user_id>/<food_id>', methods=['DELETE'])
+def delete_food(user_id, food_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        db.collection('foods').document(user_id).collection('items').document(food_id).delete()
+        return jsonify({'success': True, 'message': 'Deleted successfully'})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/notifications/<user_id>', methods=['GET'])
+def get_notifications(user_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        foods_ref = db.collection('foods').document(user_id).collection('items')
+        docs = foods_ref.stream()
+        
+        expiring_soon = []
+        expired = []
+        critical = []
+        
+        for doc in docs:
+            food_data = serialize_food_item(doc)
+            expiry_date = datetime.fromisoformat(food_data['expiryDate'].replace('Z', '+00:00'))
+            days_left = calculate_days_left(expiry_date)
+            status = get_status(days_left)
+            
+            food_data['daysLeft'] = days_left
+            food_data['status'] = status
+            
+            if days_left < 0:
+                expired.append(food_data)
+            elif days_left == 0:
+                critical.append(food_data)
+            elif days_left <= 3:
+                expiring_soon.append(food_data)
+        
+        return jsonify({
+            'success': True,
+            'expired': expired,
+            'critical': critical,
+            'expiringSoon': expiring_soon,
+            'counts': {'expired': len(expired), 'critical': len(critical), 'expiringSoon': len(expiring_soon)}
+        })
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/stats/<user_id>', methods=['GET'])
+def get_stats(user_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        foods_ref = db.collection('foods').document(user_id).collection('items')
+        docs = foods_ref.stream()
+        
+        stats = {
+            'total': 0, 'fresh': 0, 'warning': 0, 'expired': 0,
+            'byLocation': {}, 'byCategory': {},
+            'byStatus': {'fresh': 0, 'caution': 0, 'warning': 0, 'critical': 0, 'expired': 0}
+        }
+        
+        for doc in docs:
+            food_data = doc.to_dict()
+            stats['total'] += 1
+            
+            if 'expiryDate' in food_data:
+                days_left = calculate_days_left(food_data['expiryDate'])
+                status = get_status(days_left)
+                
+                if status['status'] == 'expired':
+                    stats['expired'] += 1
+                elif status['status'] in ['warning', 'critical']:
+                    stats['warning'] += 1
+                else:
+                    stats['fresh'] += 1
+                
+                stats['byStatus'][status['status']] += 1
+            
+            location = food_data.get('location', 'Unknown')
+            stats['byLocation'][location] = stats['byLocation'].get(location, 0) + 1
+            
+            category = food_data.get('category', 'Uncategorized')
+            if category:
+                stats['byCategory'][category] = stats['byCategory'].get(category, 0) + 1
+        
+        return jsonify({'success': True, 'stats': stats})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/cleanup/<user_id>', methods=['POST'])
+def cleanup(user_id):
+    if not db:
+        return jsonify({'success': False, 'error': 'Firebase not configured'}), 500
+    try:
+        foods_ref = db.collection('foods').document(user_id).collection('items')
+        docs = foods_ref.stream()
+        deleted_count = 0
+        
+        for doc in docs:
+            food_data = doc.to_dict()
+            if 'expiryDate' in food_data:
+                days_left = calculate_days_left(food_data['expiryDate'])
+                if days_left < 0:
+                    doc.reference.delete()
+                    deleted_count += 1
+        
+        return jsonify({'success': True, 'message': f'Deleted {deleted_count} items', 'deletedCount': deleted_count})
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+app = app
